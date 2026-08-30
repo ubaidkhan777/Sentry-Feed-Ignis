@@ -1,0 +1,181 @@
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  USER
+  MODERATOR
+  ADMIN
+}
+
+enum ModerationStatus {
+  PENDING     // awaiting ML classification
+  APPROVED    // clean, visible
+  FLAGGED     // ML flagged, awaiting human review
+  REMOVED     // human or auto removed
+}
+
+model User {
+  id            String    @id @default(uuid())
+  username      String    @unique
+  email         String    @unique
+  passwordHash  String?   // null for users authenticated via Firebase
+  firebaseUid   String?   @unique
+  emailVerified Boolean   @default(false)
+  role          Role      @default(USER)
+  reputation    Int       @default(0)
+  createdAt     DateTime  @default(now())
+
+  posts         Post[]
+  comments      Comment[]
+  votes         Vote[]
+  hivesOwned    Hive[]           @relation("HiveOwner")
+  memberships   HiveMembership[]
+  moderationLogs ModerationLog[] @relation("ReviewedBy")
+
+  // Follow graph: this user following others, and others following this user.
+  following     Follow[]         @relation("Following")
+  followers     Follow[]         @relation("Followers")
+
+  notificationsReceived Notification[] @relation("NotificationRecipient")
+  notificationsSent     Notification[] @relation("NotificationActor")
+}
+
+// A follows B. Posts are only visible to people B follows them + B themself
+// (see routes/posts.js), matching a private-by-default, Instagram-style model.
+model Follow {
+  id          String   @id @default(uuid())
+  followerId  String
+  followingId String
+  follower    User     @relation("Following", fields: [followerId], references: [id])
+  following   User     @relation("Followers", fields: [followingId], references: [id])
+  createdAt   DateTime @default(now())
+
+  @@unique([followerId, followingId])
+}
+
+// Follow / like / comment notifications. "actor" is who did the thing,
+// "user" is who receives the notification.
+model Notification {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation("NotificationRecipient", fields: [userId], references: [id])
+  actorId   String
+  actor     User     @relation("NotificationActor", fields: [actorId], references: [id])
+  type      String   // "follow" | "like" | "comment"
+  postId    String?
+  post      Post?    @relation(fields: [postId], references: [id])
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
+
+model Hive {
+  id          String   @id @default(uuid())
+  slug        String   @unique
+  name        String
+  description String   @default("")
+  ownerId     String
+  owner       User     @relation("HiveOwner", fields: [ownerId], references: [id])
+  createdAt   DateTime @default(now())
+
+  posts       Post[]
+  memberships HiveMembership[]
+}
+
+model HiveMembership {
+  id     String @id @default(uuid())
+  userId String
+  hiveId String
+  user   User   @relation(fields: [userId], references: [id])
+  hive   Hive   @relation(fields: [hiveId], references: [id])
+
+  @@unique([userId, hiveId])
+}
+
+model Post {
+  id               String           @id @default(uuid())
+  title            String
+  body             String
+  imageUrl         String?
+  mediaType        String           @default("image") // "image" | "video" (Reels)
+  authorId         String
+  author           User             @relation(fields: [authorId], references: [id])
+  hiveId           String?
+  hive             Hive?            @relation(fields: [hiveId], references: [id])
+  createdAt        DateTime         @default(now())
+
+  // moderation
+  moderationStatus ModerationStatus @default(PENDING)
+  toxicityScore    Float?
+  isDuplicate      Boolean          @default(false)
+  duplicateOfId    String?
+  tags             String[]         @default([])
+
+  // trending
+  score            Float            @default(0)
+
+  comments         Comment[]
+  votes            Vote[]
+  moderationLogs   ModerationLog[]
+  notifications    Notification[]
+
+  @@index([hiveId, createdAt])
+  @@index([moderationStatus])
+}
+
+model Comment {
+  id               String           @id @default(uuid())
+  body             String
+  authorId         String
+  author           User             @relation(fields: [authorId], references: [id])
+  postId           String
+  post             Post             @relation(fields: [postId], references: [id])
+  parentId         String?
+  createdAt        DateTime         @default(now())
+
+  moderationStatus ModerationStatus @default(PENDING)
+  toxicityScore    Float?
+
+  votes            Vote[]
+
+  @@index([postId])
+}
+
+model Vote {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  postId    String?
+  post      Post?    @relation(fields: [postId], references: [id])
+  commentId String?
+  comment   Comment? @relation(fields: [commentId], references: [id])
+  value     Int      // 1 or -1
+  createdAt DateTime @default(now())
+
+  @@unique([userId, postId])
+  @@unique([userId, commentId])
+}
+
+// Every AI moderation decision + human override is logged here,
+// which is what powers the precision/recall/human-agreement evaluation.
+model ModerationLog {
+  id             String   @id @default(uuid())
+  postId         String?
+  post           Post?    @relation(fields: [postId], references: [id])
+  aiLabel        String   // "toxic" | "clean" | "spam" | "duplicate"
+  aiConfidence   Float
+  humanLabel     String?  // null until a moderator reviews it
+  humanReviewerId String?
+  humanReviewer  User?    @relation("ReviewedBy", fields: [humanReviewerId], references: [id])
+  agreed         Boolean?
+  createdAt      DateTime @default(now())
+  reviewedAt     DateTime?
+}
